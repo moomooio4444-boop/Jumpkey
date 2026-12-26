@@ -1,0 +1,357 @@
+name: Build Jump Key for iOS
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/build.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Write the Jump Key project
+        shell: bash
+        run: |
+          mkdir -p src tests
+          cat > mod.json <<'END_OF_SOURCE'
+          {
+              "geode": "6.2.0",
+              "gd": { "ios": "2.2091" },
+              "version": "v1.0.0",
+              "id": "local.jump-key-ios",
+              "name": "Jump Key",
+              "developer": "Local Build",
+              "description": "Choose a hardware keyboard key for Player 1 jump on iOS. Optionally turn off tap jumps.",
+              "settings": {
+                  "jump-key": {
+                      "name": "Jump Key",
+                      "description": "Pick one physical key. Leave and reopen the level after changing it. Start with J to avoid conflicts.",
+                      "type": "string",
+                      "default": "J",
+                      "one-of": [
+                          "Space", "Up", "W", "J", "K", "F", "G", "H", "L", "Z", "X", "C",
+                          "V", "B", "N", "M", "A", "S", "D", "Q", "E", "R", "T", "Y", "U",
+                          "I", "O", "P", "Left", "Right", "Down", "Enter", "Tab",
+                          "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
+                          "LeftShift", "RightShift", "LeftControl", "RightControl",
+                          "NumPad0", "NumPad1", "NumPad2", "NumPad3", "NumPad4",
+                          "NumPad5", "NumPad6", "NumPad7", "NumPad8", "NumPad9"
+                      ]
+                  },
+                  "block-taps": {
+                      "name": "Block Tap Jumps",
+                      "description": "Ignore Player 1 touch jumps. Test the key first. Leave and reopen the level after changing this.",
+                      "type": "bool",
+                      "default": false
+                  }
+              }
+          }
+          END_OF_SOURCE
+
+          cat > CMakeLists.txt <<'END_OF_SOURCE'
+          cmake_minimum_required(VERSION 3.25)
+          set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "iOS device architecture")
+          set(CMAKE_CXX_STANDARD 23)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+          project(JumpKeyIOS VERSION 1.0.0)
+
+          if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+              message(FATAL_ERROR "Use the iOS build workflow or configure CMake for iOS.")
+          endif()
+          if(NOT DEFINED ENV{GEODE_SDK})
+              message(FATAL_ERROR "Set GEODE_SDK to your Geode SDK directory.")
+          endif()
+
+          add_library(${PROJECT_NAME} SHARED src/main.cpp)
+          add_subdirectory("$ENV{GEODE_SDK}" "${CMAKE_CURRENT_BINARY_DIR}/geode")
+          setup_geode_mod(${PROJECT_NAME})
+          END_OF_SOURCE
+
+          cat > src/JumpInput.hpp <<'END_OF_SOURCE'
+          #pragma once
+
+          namespace jumpkey {
+              // Merge the key and the finger so lifting one doesn't end the other hold.
+              // A true return value means the game needs that press or release.
+              class JumpInput {
+                  bool key = false;
+                  bool finger = false;
+                  bool blockTaps = false;
+
+              public:
+                  JumpInput() = default;
+                  explicit JumpInput(bool block) : blockTaps(block) {}
+
+                  bool keyboard(bool down) {
+                      if (key == down) return false;
+                      key = down;
+                      return !finger;
+                  }
+
+                  bool touch(bool down) {
+                      if (blockTaps) return false;
+                      finger = down;
+                      // Let the game handle its own touch events when the key is up.
+                      return !key;
+                  }
+
+                  bool keyHeld() const { return key; }
+
+                  // The game cleans up its own touch holds on pause, reset and exit.
+                  // A keyboard-only hold needs a release from us.
+                  bool clear() {
+                      bool release = key && !finger;
+                      key = false;
+                      finger = false;
+                      return release;
+                  }
+              };
+          }
+          END_OF_SOURCE
+
+          cat > src/main.cpp <<'END_OF_SOURCE'
+          #include <Geode/Geode.hpp>
+          #include <Geode/modify/GJBaseGameLayer.hpp>
+          #include <Geode/modify/PlayLayer.hpp>
+          #include <Geode/modify/UILayer.hpp>
+          #include <Geode/utils/Keyboard.hpp>
+          #include "JumpInput.hpp"
+
+          using namespace geode::prelude;
+
+          namespace {
+              constexpr int jumpButton = static_cast<int>(PlayerButton::Jump);
+
+              // UILayer sends input synchronously on the game thread. Mark just the
+              // duration of a touch callback, including nested callbacks.
+              struct TouchScope {
+                  static inline GJBaseGameLayer* owner = nullptr;
+                  GJBaseGameLayer* previous = owner;
+                  explicit TouchScope(GJBaseGameLayer* layer) { owner = layer; }
+                  ~TouchScope() { owner = previous; }
+              };
+          }
+
+          class $modify(JumpKeyPlayLayer, PlayLayer) {
+          public:
+              struct Fields {
+                  jumpkey::JumpInput input;
+                  ListenerHandle listener;
+              };
+
+              bool init(GJGameLevel* level, bool dontCreateObjects) {
+                  if (!PlayLayer::init(level, dontCreateObjects)) return false;
+
+                  auto mod = Mod::get();
+                  auto name = mod->getSettingValue<std::string>("jump-key");
+                  auto binding = geode::Keybind::fromString(name).unwrapOrDefault();
+                  if (binding.key == cocos2d::KEY_None) {
+                      log::warn("Unknown jump key '{}'. Keeping touch input enabled.", name);
+                      return true;
+                  }
+
+                  // The listener belongs to this level and listens for one key only.
+                  m_fields->input = jumpkey::JumpInput(mod->getSettingValue<bool>("block-taps"));
+                  m_fields->listener = KeyboardInputEvent(binding.key).listen(
+                      [this, binding](KeyboardInputData& data) -> bool {
+                          if (PlayLayer::get() != this || !isRunning() || m_isPaused ||
+                              m_hasCompletedLevel || m_levelEndAnimationStarted || !m_player1) {
+                              return false;
+                          }
+
+                          using Action = KeyboardInputData::Action;
+                          auto& input = m_fields->input;
+                          if (data.action == Action::Repeat) return input.keyHeld();
+
+                          bool down = data.action == Action::Press;
+                          if (down) {
+                              // Leave system shortcuts alone. Still allow a modifier
+                              // selected as the jump key to act on its own.
+                              constexpr int shortcuts = KeyboardModifier::Control |
+                                  KeyboardModifier::Super | KeyboardModifier::Alt;
+                              if (m_player1->m_isDead ||
+                                  (data.modifiers.value & shortcuts & ~binding.modifiers.value)) {
+                                  return false;
+                              }
+                          } else if (!input.keyHeld()) {
+                              return false;
+                          }
+
+                          if (input.keyboard(down)) {
+                              // queueButton takes isPlayer2. Keep the original event time.
+                              this->queueButton(jumpButton, down, false, data.timestamp);
+                          }
+                          return true; // Consume this key so it can't also fire a vanilla action.
+                      }
+                  );
+                  return true;
+              }
+
+              bool forwardJumpTouch(bool down) {
+                  return m_fields->input.touch(down);
+              }
+
+              void cancelKeyHold() {
+                  if (!m_fields->input.clear() || !m_player1) return;
+                  // Pausing in the same frame as a press can leave the press queued.
+                  // Put a matching release after it without deleting other inputs.
+                  for (auto it = m_queuedButtons.rbegin(); it != m_queuedButtons.rend(); ++it) {
+                      if (it->m_button != PlayerButton::Jump || it->m_isPlayer2) continue;
+                      if (it->m_isPush) this->queueButton(jumpButton, false, false, it->m_timestamp);
+                      return;
+                  }
+                  // handleButton takes isPlayer1, the opposite of queueButton.
+                  this->handleButton(false, jumpButton, true);
+              }
+
+              void pauseGame(bool unfocused) {
+                  cancelKeyHold();
+                  PlayLayer::pauseGame(unfocused);
+              }
+
+              void resetLevel() {
+                  cancelKeyHold();
+                  PlayLayer::resetLevel();
+              }
+
+              void onExit() {
+                  cancelKeyHold();
+                  PlayLayer::onExit();
+              }
+          };
+
+          class $modify(JumpKeyUILayer, UILayer) {
+              bool ccTouchBegan(CCTouch* touch, CCEvent* event) {
+                  TouchScope scope(m_gameLayer);
+                  return UILayer::ccTouchBegan(touch, event);
+              }
+
+              void ccTouchMoved(CCTouch* touch, CCEvent* event) {
+                  TouchScope scope(m_gameLayer);
+                  UILayer::ccTouchMoved(touch, event);
+              }
+
+              void ccTouchEnded(CCTouch* touch, CCEvent* event) {
+                  TouchScope scope(m_gameLayer);
+                  UILayer::ccTouchEnded(touch, event);
+              }
+
+              void ccTouchCancelled(CCTouch* touch, CCEvent* event) {
+                  TouchScope scope(m_gameLayer);
+                  UILayer::ccTouchCancelled(touch, event);
+              }
+          };
+
+          class $modify(JumpKeyGameLayer, GJBaseGameLayer) {
+              void queueButton(int button, bool down, bool isPlayer2, double timestamp) {
+                  // Keep menus, editor playtests, P2, and platformer movement intact.
+                  if (TouchScope::owner == this && !isPlayer2 && button == jumpButton) {
+                      auto play = PlayLayer::get();
+                      if (play == TouchScope::owner &&
+                          !static_cast<JumpKeyPlayLayer*>(play)->forwardJumpTouch(down)) {
+                          return;
+                      }
+                  }
+                  GJBaseGameLayer::queueButton(button, down, isPlayer2, timestamp);
+              }
+          };
+          END_OF_SOURCE
+
+          cat > tests/input.cpp <<'END_OF_SOURCE'
+          #include "../src/JumpInput.hpp"
+          #include <cassert>
+          #include <iostream>
+
+          using jumpkey::JumpInput;
+
+          int main() {
+              JumpInput both;
+              assert(!both.keyboard(false));
+              assert(both.keyboard(true));
+              assert(both.keyHeld());
+              for (int i = 0; i < 100; ++i) assert(!both.keyboard(true));
+              assert(both.keyboard(false));
+              assert(!both.keyHeld());
+              assert(!both.keyboard(false));
+
+              // Finger first, then key. Jump ends on the last release.
+              assert(both.touch(true));
+              assert(!both.keyboard(true));
+              assert(!both.touch(false));
+              assert(both.keyboard(false));
+
+              // Key first, then finger.
+              assert(both.keyboard(true));
+              assert(!both.touch(true));
+              assert(!both.keyboard(false));
+              assert(both.touch(false));
+
+              // A pause during a keyboard hold releases exactly once.
+              assert(both.keyboard(true));
+              assert(both.clear());
+              assert(!both.clear());
+              assert(!both.keyboard(false));
+              assert(both.keyboard(true));
+              assert(both.keyboard(false));
+
+              JumpInput onlyKey(true);
+              assert(!onlyKey.touch(true));
+              assert(onlyKey.keyboard(true));
+              assert(!onlyKey.touch(false));
+              assert(onlyKey.keyboard(false));
+              assert(!onlyKey.touch(true));
+              assert(!onlyKey.touch(false));
+              assert(onlyKey.keyboard(true));
+              assert(onlyKey.clear());
+              assert(!onlyKey.touch(true));
+              assert(!onlyKey.touch(false));
+
+              std::cout << "Hold, repeat, release, overlapping inputs, cleanup and tap blocking passed.\n";
+          }
+          END_OF_SOURCE
+
+
+      - name: Check input behavior
+        run: |
+          c++ -std=c++20 -Wall -Wextra -Werror tests/input.cpp -o "$RUNNER_TEMP/jump-test"
+          "$RUNNER_TEMP/jump-test"
+
+      - name: Build with Geode
+        uses: geode-sdk/build-geode-mod@main
+        id: mod
+        with:
+          sdk: given
+          target: iOS
+          build-config: Release
+
+      - name: Verify the iOS package
+        env:
+          OUTPUT: ${{ steps.mod.outputs.build-output }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, zipfile
+          root = pathlib.Path(os.environ["OUTPUT"])
+          package, = root.glob("*.geode")
+          with zipfile.ZipFile(package) as z:
+              assert z.testzip() is None
+              meta = json.loads(z.read("mod.json"))
+              assert meta["gd"]["ios"] == "2.2091"
+              assert meta["id"] == "local.jump-key-ios"
+              assert any(name.endswith(".ios.dylib") for name in z.namelist())
+          print("Verified", package.name)
+          PY
+
+      - name: Save the installable mod
+        uses: actions/upload-artifact@v7
+        with:
+          name: JumpKey-iOS
+          path: ${{ steps.mod.outputs.build-output }}/*.geode
+          if-no-files-found: error
