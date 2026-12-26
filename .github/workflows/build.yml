@@ -2,6 +2,14 @@ name: Build Jump Key for iOS
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Mac build runner
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-latest
   push:
     paths: [".github/workflows/build.yml"]
 
@@ -10,7 +18,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner == 'macos-latest' && 'macos-latest' || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -24,32 +32,44 @@ jobs:
           {
               "geode": "6.2.0",
               "gd": { "ios": "2.2091" },
-              "version": "v1.0.0",
+              "version": "v1.1.0",
               "id": "local.jump-key-ios",
               "name": "Jump Key",
               "developer": "Local Build",
-              "description": "Choose a hardware keyboard key for Player 1 jump on iOS. Optionally turn off tap jumps.",
+              "description": "Bind two jump keys and a practice checkpoint key on iOS.",
               "settings": {
-                  "jump-key": {
-                      "name": "Jump Key",
-                      "description": "Pick one physical key. Leave and reopen the level after changing it. Start with J to avoid conflicts.",
-                      "type": "string",
+                  "jump-p1": {
+                      "type": "keybind",
+                      "name": "Player 1 Jump",
                       "default": "J",
-                      "one-of": [
-                          "Space", "Up", "W", "J", "K", "F", "G", "H", "L", "Z", "X", "C",
-                          "V", "B", "N", "M", "A", "S", "D", "Q", "E", "R", "T", "Y", "U",
-                          "I", "O", "P", "Left", "Right", "Down", "Enter", "Tab",
-                          "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
-                          "LeftShift", "RightShift", "LeftControl", "RightControl",
-                          "NumPad0", "NumPad1", "NumPad2", "NumPad3", "NumPad4",
-                          "NumPad5", "NumPad6", "NumPad7", "NumPad8", "NumPad9"
-                      ]
+                      "category": "gameplay",
+                      "description": "Tap the binding and press a key. Use a different key for each action. Apply changes and reopen the level."
+                  },
+                  "jump-p2": {
+                      "type": "keybind",
+                      "name": "Player 2 Jump",
+                      "default": "K",
+                      "category": "gameplay",
+                      "description": "Controls the second player in two-player levels. Ordinary dual levels still use Player 1."
+                  },
+                  "place-checkpoint": {
+                      "type": "keybind",
+                      "name": "Place Checkpoint",
+                      "default": "Z",
+                      "category": "gameplay",
+                      "description": "Press once in Practice Mode to request a checkpoint. Holding the key does not repeat."
                   },
                   "block-taps": {
-                      "name": "Block Tap Jumps",
-                      "description": "Ignore Player 1 touch jumps. Test the key first. Leave and reopen the level after changing this.",
                       "type": "bool",
-                      "default": false
+                      "name": "Block P1 Tap Jumps",
+                      "default": false,
+                      "description": "Ignore Player 1 touch jumps when a jump key is assigned. Test your key first."
+                  },
+                  "block-p2-taps": {
+                      "type": "bool",
+                      "name": "Block P2 Tap Jumps",
+                      "default": false,
+                      "description": "Ignore only Player 2 touch jumps in two-player levels when a key is assigned."
                   }
               }
           }
@@ -61,7 +81,7 @@ jobs:
           set(CMAKE_CXX_STANDARD 23)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
           set(CMAKE_CXX_VISIBILITY_PRESET hidden)
-          project(JumpKeyIOS VERSION 1.0.0)
+          project(JumpKeyIOS VERSION 1.1.0)
 
           if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
               message(FATAL_ERROR "Use the iOS build workflow or configure CMake for iOS.")
@@ -77,40 +97,97 @@ jobs:
 
           cat > src/JumpInput.hpp <<'END_OF_SOURCE'
           #pragma once
+          #include <array>
+          #include <vector>
 
           namespace jumpkey {
-              // Merge the key and the finger so lifting one doesn't end the other hold.
-              // A true return value means the game needs that press or release.
-              class JumpInput {
-                  bool key = false;
-                  bool finger = false;
-                  bool blockTaps = false;
+              // Pass lets the game see the key. Consume handles it without another game action.
+              enum class Command { Pass, Consume, P1, P2, Place };
+              struct Context {
+                  bool alive;
+                  bool canPlayP2;
+                  bool canPlace;
+              };
+
+              class Controls {
+                  struct Binding {
+                      int code;
+                      unsigned modifiers;
+                      Command action;
+                      bool held = false;
+                  };
+
+                  std::vector<Binding> keys;
+                  bool finger[2] = {};
+                  bool block[2] = {};
+
+                  static Command jump(bool p2) { return p2 ? Command::P2 : Command::P1; }
+
+                  bool held(Command action) const {
+                      for (auto const& k : keys)
+                          if (k.action == action && k.held) return true;
+                      return false;
+                  }
 
               public:
-                  JumpInput() = default;
-                  explicit JumpInput(bool block) : blockTaps(block) {}
-
-                  bool keyboard(bool down) {
-                      if (key == down) return false;
-                      key = down;
-                      return !finger;
+                  // First assignment wins if the same shortcut is listed twice.
+                  bool bind(int code, unsigned mods, Command action) {
+                      for (auto const& k : keys)
+                          if (k.code == code && k.modifiers == mods) return false;
+                      keys.push_back({code, mods, action});
+                      return true;
                   }
 
-                  bool touch(bool down) {
-                      if (blockTaps) return false;
-                      finger = down;
-                      // Let the game handle its own touch events when the key is up.
-                      return !key;
+                  void blockTaps(bool p2, bool requested) {
+                      block[p2] = false;
+                      for (auto const& k : keys)
+                          if (k.action == jump(p2)) block[p2] = requested;
                   }
 
-                  bool keyHeld() const { return key; }
+                  // Called only for touch-originated jumps. Keep a hold until both
+                  // the finger and every key for that player have been released.
+                  bool touch(bool p2, bool down) {
+                      if (block[p2]) return false;
+                      finger[p2] = down;
+                      return !held(jump(p2));
+                  }
 
-                  // The game cleans up its own touch holds on pause, reset and exit.
-                  // A keyboard-only hold needs a release from us.
-                  bool clear() {
-                      bool release = key && !finger;
-                      key = false;
-                      finger = false;
+                  Command key(int code, unsigned mods, bool down, bool repeat, Context ctx) {
+                      // A release belongs to the original key-down, even if a modifier
+                      // was released first or practice mode changed during the hold.
+                      for (auto& k : keys) {
+                          if (k.code != code || !k.held) continue;
+                          if (down || repeat) return Command::Consume;
+                          k.held = false;
+                          if (k.action == Command::Place || held(k.action) ||
+                              finger[k.action == Command::P2]) return Command::Consume;
+                          return k.action;
+                      }
+                      if (!down || repeat || !ctx.alive) return Command::Pass;
+
+                      for (auto& k : keys) {
+                          if (k.code != code || k.modifiers != mods) continue;
+                          if (k.action == Command::P2 && !ctx.canPlayP2) return Command::Pass;
+                          if (k.action == Command::Place) {
+                              if (!ctx.canPlace) return Command::Pass;
+                              k.held = true;
+                              return Command::Place;
+                          }
+                          bool active = held(k.action) || finger[k.action == Command::P2];
+                          k.held = true;
+                          return active ? Command::Consume : k.action;
+                      }
+                      return Command::Pass;
+                  }
+
+                  // Return which keyboard holds still need a release. The game
+                  // cleans up its own touch holds on pause, reset and exit.
+                  std::array<bool, 2> clear() {
+                      std::array<bool, 2> release = {
+                          held(Command::P1) && !finger[0], held(Command::P2) && !finger[1]
+                      };
+                      for (auto& k : keys) k.held = false;
+                      finger[0] = finger[1] = false;
                       return release;
                   }
               };
@@ -119,10 +196,12 @@ jobs:
 
           cat > src/main.cpp <<'END_OF_SOURCE'
           #include <Geode/Geode.hpp>
+          #include <Geode/loader/SettingV3.hpp>
           #include <Geode/modify/GJBaseGameLayer.hpp>
           #include <Geode/modify/PlayLayer.hpp>
           #include <Geode/modify/UILayer.hpp>
           #include <Geode/utils/Keyboard.hpp>
+          #include <set>
           #include "JumpInput.hpp"
 
           using namespace geode::prelude;
@@ -130,8 +209,7 @@ jobs:
           namespace {
               constexpr int jumpButton = static_cast<int>(PlayerButton::Jump);
 
-              // UILayer sends input synchronously on the game thread. Mark just the
-              // duration of a touch callback, including nested callbacks.
+              // Scope the tap filter to the game's synchronous touch callbacks.
               struct TouchScope {
                   static inline GJBaseGameLayer* owner = nullptr;
                   GJBaseGameLayer* previous = owner;
@@ -143,87 +221,105 @@ jobs:
           class $modify(JumpKeyPlayLayer, PlayLayer) {
           public:
               struct Fields {
-                  jumpkey::JumpInput input;
-                  ListenerHandle listener;
+                  jumpkey::Controls controls;
+                  std::vector<ListenerHandle> listeners;
               };
 
               bool init(GJGameLevel* level, bool dontCreateObjects) {
                   if (!PlayLayer::init(level, dontCreateObjects)) return false;
-
                   auto mod = Mod::get();
-                  auto name = mod->getSettingValue<std::string>("jump-key");
-                  auto binding = geode::Keybind::fromString(name).unwrapOrDefault();
-                  if (binding.key == cocos2d::KEY_None) {
-                      log::warn("Unknown jump key '{}'. Keeping touch input enabled.", name);
-                      return true;
-                  }
-
-                  // The listener belongs to this level and listens for one key only.
-                  m_fields->input = jumpkey::JumpInput(mod->getSettingValue<bool>("block-taps"));
-                  m_fields->listener = KeyboardInputEvent(binding.key).listen(
-                      [this, binding](KeyboardInputData& data) -> bool {
-                          if (PlayLayer::get() != this || !isRunning() || m_isPaused ||
-                              m_hasCompletedLevel || m_levelEndAnimationStarted || !m_player1) {
-                              return false;
-                          }
-
-                          using Action = KeyboardInputData::Action;
-                          auto& input = m_fields->input;
-                          if (data.action == Action::Repeat) return input.keyHeld();
-
-                          bool down = data.action == Action::Press;
-                          if (down) {
-                              // Leave system shortcuts alone. Still allow a modifier
-                              // selected as the jump key to act on its own.
-                              constexpr int shortcuts = KeyboardModifier::Control |
-                                  KeyboardModifier::Super | KeyboardModifier::Alt;
-                              if (m_player1->m_isDead ||
-                                  (data.modifiers.value & shortcuts & ~binding.modifiers.value)) {
-                                  return false;
-                              }
-                          } else if (!input.keyHeld()) {
-                              return false;
-                          }
-
-                          if (input.keyboard(down)) {
-                              // queueButton takes isPlayer2. Keep the original event time.
-                              this->queueButton(jumpButton, down, false, data.timestamp);
-                          }
-                          return true; // Consume this key so it can't also fire a vanilla action.
+                  std::set<cocos2d::enumKeyCodes> codes;
+                  // Geode handles recording, displaying and saving each binding.
+                  // Keep a single raw input listener per physical key for accurate releases.
+                  auto read = [&](char const* id, jumpkey::Command action) {
+                      auto keys = mod->getSettingValue<std::vector<geode::Keybind>>(id);
+                      for (auto const& k : keys) {
+                          if (k.key == cocos2d::KEY_None) continue;
+                          if (m_fields->controls.bind(static_cast<int>(k.key), k.modifiers.value, action))
+                              codes.insert(k.key);
+                          else
+                              log::warn("Jump Key skipped duplicate binding for {}", id);
                       }
-                  );
+                  };
+                  read("jump-p1", jumpkey::Command::P1);
+                  read("jump-p2", jumpkey::Command::P2);
+                  read("place-checkpoint", jumpkey::Command::Place);
+                  m_fields->controls.blockTaps(false, mod->getSettingValue<bool>("block-taps"));
+                  m_fields->controls.blockTaps(true, mod->getSettingValue<bool>("block-p2-taps"));
+                  for (auto code : codes) {
+                      m_fields->listeners.push_back(KeyboardInputEvent(code).listen(
+                          [this, code](KeyboardInputData& data) -> bool {
+                              return this->onJumpKeyInput(code, data);
+                          }
+                      ));
+                  }
                   return true;
               }
 
-              bool forwardJumpTouch(bool down) {
-                  return m_fields->input.touch(down);
+              bool twoPlayerLevel() const {
+                  return m_levelSettings && m_levelSettings->m_twoPlayerMode;
               }
 
-              void cancelKeyHold() {
-                  if (!m_fields->input.clear() || !m_player1) return;
-                  // Pausing in the same frame as a press can leave the press queued.
-                  // Put a matching release after it without deleting other inputs.
+              bool onJumpKeyInput(cocos2d::enumKeyCodes code, KeyboardInputData& data) {
+                  if (PlayLayer::get() != this || !isRunning() || m_isPaused ||
+                      m_hasCompletedLevel || m_levelEndAnimationStarted || !m_player1) return false;
+
+                  using Action = KeyboardInputData::Action;
+                  using Cmd = jumpkey::Command;
+                  bool down = data.action == Action::Press;
+                  jumpkey::Context ctx{
+                      !m_player1->m_isDead,
+                      twoPlayerLevel() && m_player2 && !m_player2->m_isDead,
+                      m_isPracticeMode && m_uiLayer
+                  };
+                  auto cmd = m_fields->controls.key(static_cast<int>(code), data.modifiers.value,
+                      down, data.action == Action::Repeat, ctx);
+                  if (cmd == Cmd::Pass) return false;
+                  if (cmd == Cmd::Place) {
+                      // Ask the same UI handler as the practice checkpoint button.
+                      // The normal game still decides whether placement is allowed.
+                      m_uiLayer->onCheck(nullptr);
+                  } else if (cmd == Cmd::P1 || cmd == Cmd::P2) {
+                      this->queueButton(jumpButton, down, cmd == Cmd::P2, data.timestamp);
+                  }
+                  return true;
+              }
+
+              bool forwardJumpTouch(bool p2, bool down) {
+                  if (p2 && !twoPlayerLevel()) return true;
+                  return m_fields->controls.touch(p2, down);
+              }
+
+              void releaseJumpKey(bool p2) {
+                  if (!(p2 ? m_player2 : m_player1)) return;
+                  // Match a same-frame queued press to the correct player.
                   for (auto it = m_queuedButtons.rbegin(); it != m_queuedButtons.rend(); ++it) {
-                      if (it->m_button != PlayerButton::Jump || it->m_isPlayer2) continue;
-                      if (it->m_isPush) this->queueButton(jumpButton, false, false, it->m_timestamp);
+                      if (it->m_button != PlayerButton::Jump || it->m_isPlayer2 != p2) continue;
+                      if (it->m_isPush) this->queueButton(jumpButton, false, p2, it->m_timestamp);
                       return;
                   }
-                  // handleButton takes isPlayer1, the opposite of queueButton.
-                  this->handleButton(false, jumpButton, true);
+                  // handleButton takes isPlayer1, unlike queueButton.
+                  this->handleButton(false, jumpButton, !p2);
+              }
+
+              void cancelKeyHolds() {
+                  auto release = m_fields->controls.clear();
+                  if (release[0]) releaseJumpKey(false);
+                  if (release[1]) releaseJumpKey(true);
               }
 
               void pauseGame(bool unfocused) {
-                  cancelKeyHold();
+                  cancelKeyHolds();
                   PlayLayer::pauseGame(unfocused);
               }
 
               void resetLevel() {
-                  cancelKeyHold();
+                  cancelKeyHolds();
                   PlayLayer::resetLevel();
               }
 
               void onExit() {
-                  cancelKeyHold();
+                  cancelKeyHolds();
                   PlayLayer::onExit();
               }
           };
@@ -252,11 +348,11 @@ jobs:
 
           class $modify(JumpKeyGameLayer, GJBaseGameLayer) {
               void queueButton(int button, bool down, bool isPlayer2, double timestamp) {
-                  // Keep menus, editor playtests, P2, and platformer movement intact.
-                  if (TouchScope::owner == this && !isPlayer2 && button == jumpButton) {
+                  // Keep menus, editor playtests and platformer movement intact.
+                  if (TouchScope::owner == this && button == jumpButton) {
                       auto play = PlayLayer::get();
                       if (play == TouchScope::owner &&
-                          !static_cast<JumpKeyPlayLayer*>(play)->forwardJumpTouch(down)) {
+                          !static_cast<JumpKeyPlayLayer*>(play)->forwardJumpTouch(isPlayer2, down)) {
                           return;
                       }
                   }
@@ -270,51 +366,78 @@ jobs:
           #include <cassert>
           #include <iostream>
 
-          using jumpkey::JumpInput;
+          using namespace jumpkey;
 
           int main() {
-              JumpInput both;
-              assert(!both.keyboard(false));
-              assert(both.keyboard(true));
-              assert(both.keyHeld());
-              for (int i = 0; i < 100; ++i) assert(!both.keyboard(true));
-              assert(both.keyboard(false));
-              assert(!both.keyHeld());
-              assert(!both.keyboard(false));
+              using enum Command;
+              Context ctx{true, true, true};
+              Controls c;
+              assert(c.bind('J', 0, P1));
+              assert(c.bind('K', 0, P2));
+              assert(c.bind('Z', 0, Place));
+              assert(c.bind('F', 0, P1));
+              assert(c.bind('J', 1, P2));
+              assert(!c.bind('K', 0, Place));
+              auto press = [&](int code, unsigned mods = 0) {
+                  return c.key(code, mods, true, false, ctx);
+              };
+              auto up = [&](int code) { return c.key(code, 0, false, false, ctx); };
+              auto repeat = [&](int code) { return c.key(code, 0, false, true, ctx); };
 
-              // Finger first, then key. Jump ends on the last release.
-              assert(both.touch(true));
-              assert(!both.keyboard(true));
-              assert(!both.touch(false));
-              assert(both.keyboard(false));
+              // Simultaneous holds, no auto-repeat, release in either order.
+              assert(press('J') == P1 && press('K') == P2);
+              assert(press('J') == Consume && repeat('K') == Consume);
+              assert(up('J') == P1 && up('K') == P2 && up('K') == Pass);
+              assert(press('K') == P2 && press('J') == P1);
+              assert(up('K') == P2 && up('J') == P1);
 
-              // Key first, then finger.
-              assert(both.keyboard(true));
-              assert(!both.touch(true));
-              assert(!both.keyboard(false));
-              assert(both.touch(false));
+              // Unassigned shortcuts pass through. Release tracks the physical key.
+              assert(press('Q') == Pass && press('J', 2) == Pass);
+              assert(press('J', 1) == P2 && up('J') == P2);
+              assert(press('J') == P1 && press('F') == Consume);
+              assert(up('J') == Consume && up('F') == P1);
 
-              // A pause during a keyboard hold releases exactly once.
-              assert(both.keyboard(true));
-              assert(both.clear());
-              assert(!both.clear());
-              assert(!both.keyboard(false));
-              assert(both.keyboard(true));
-              assert(both.keyboard(false));
+              // Only a fresh press in practice requests a checkpoint.
+              ctx.canPlace = false;
+              ctx.canPlayP2 = false;
+              assert(press('Z') == Pass && press('K') == Pass);
+              assert(press('J') == P1);
+              ctx.canPlace = true;
+              assert(press('Z') == Place);
+              for (int i = 0; i < 100; ++i) {
+                  assert(repeat('Z') == Consume && press('Z') == Consume);
+              }
+              assert(up('Z') == Consume && press('Z') == Place);
+              ctx.canPlace = false;
+              assert(up('Z') == Consume && up('J') == P1);
+              ctx = {false, true, true};
+              assert(press('Z') == Pass && press('J') == Pass && press('K') == Pass);
+              ctx.alive = true;
 
-              JumpInput onlyKey(true);
-              assert(!onlyKey.touch(true));
-              assert(onlyKey.keyboard(true));
-              assert(!onlyKey.touch(false));
-              assert(onlyKey.keyboard(false));
-              assert(!onlyKey.touch(true));
-              assert(!onlyKey.touch(false));
-              assert(onlyKey.keyboard(true));
-              assert(onlyKey.clear());
-              assert(!onlyKey.touch(true));
-              assert(!onlyKey.touch(false));
+              // Independent touch filtering and overlapped holds.
+              assert(c.touch(false, true) && press('J') == Consume);
+              assert(!c.touch(false, false) && up('J') == P1);
+              assert(press('K') == P2 && !c.touch(true, true));
+              assert(up('K') == Consume && c.touch(true, false));
+              c.blockTaps(false, true);
+              assert(!c.touch(false, true) && c.touch(true, true));
+              assert(!c.touch(false, false) && c.touch(true, false));
+              c.blockTaps(true, true);
+              assert(!c.touch(true, true) && press('K') == P2);
+              assert(!c.touch(true, false) && up('K') == P2);
+              Controls unbound;
+              unbound.blockTaps(true, true);
+              assert(unbound.touch(true, true) && unbound.touch(true, false));
 
-              std::cout << "Hold, repeat, release, overlapping inputs, cleanup and tap blocking passed.\n";
+              // Pausing clears each player once and forgets any checkpoint hold.
+              assert(press('J') == P1 && press('K') == P2 && press('Z') == Place);
+              auto releases = c.clear();
+              assert(releases[0] && releases[1]);
+              releases = c.clear();
+              assert(!releases[0] && !releases[1]);
+              assert(up('K') == Pass && up('J') == Pass && repeat('Z') == Pass);
+              assert(press('Z') == Place && up('Z') == Consume);
+              std::cout << "Jump Key controls passed.\n";
           }
           END_OF_SOURCE
 
@@ -352,6 +475,6 @@ jobs:
       - name: Save the installable mod
         uses: actions/upload-artifact@v7
         with:
-          name: JumpKey-iOS
+          name: JumpKey-iOS-1.1
           path: ${{ steps.mod.outputs.build-output }}/*.geode
           if-no-files-found: error
